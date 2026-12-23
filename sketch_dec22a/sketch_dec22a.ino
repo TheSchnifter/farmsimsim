@@ -15,6 +15,12 @@
 #define BTN_ROLL   25 // D25
 #define BTN_SEASON 26 // D26
 
+// Audio Output (8 ohm, 0.25W speaker wired to D27 via 100-150 ohm series resistor -> GND,
+// or via a small transistor/PAM8403 amp from D27 + GND)
+#define SPEAKER_PIN        27 // D27 (GPIO 27, LEDC hardware PWM; safe with bootloader_random)
+#define SPEAKER_PWM_RES     8 // 8-bit LEDC resolution (0..255)
+#define SPEAKER_DUTY       64 // 25% pulse wave: crisp pinball timbre + lower current for 8 ohm 0.25W speaker
+
 // Waveshare 4.2" B/W Rev2.2 (400x300)
 GxEPD2_BW<GxEPD2_420_GDEY042T81, GxEPD2_420_GDEY042T81::HEIGHT> display(
   GxEPD2_420_GDEY042T81(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY)
@@ -178,6 +184,153 @@ struct ButtonState {
 ButtonState btnRoll   = {BTN_ROLL, false, HIGH, 0};
 ButtonState btnSeason = {BTN_SEASON, false, HIGH, 0};
 
+// --- AUDIO ENGINE: WHIRLWIND-INSPIRED PINBALL THEME (CORE 0 FREERTOS TASK) ---
+// Uses ESP32 Core 3.x LEDC hardware PWM (no I2S/ADC conflict with bootloader_random).
+// Frequencies are voiced in D4..A5 (294-1175 Hz), the resonant sweet spot of a small 8 ohm 0.25W speaker.
+struct NoteStep {
+  uint16_t freq;       // Hz (0 = rest)
+  uint16_t durationMs; // Total step duration in ms
+};
+
+// Note frequencies (Hz)
+#define N_REST 0
+#define N_C4   262
+#define N_Cs4  277
+#define N_D4   294
+#define N_Eb4  311
+#define N_E4   330
+#define N_F4   349
+#define N_Fs4  370
+#define N_G4   392
+#define N_Gs4  415
+#define N_A4   440
+#define N_Bb4  466
+#define N_B4   494
+#define N_C5   523
+#define N_Cs5  554
+#define N_D5   587
+#define N_Eb5  622
+#define N_E5   659
+#define N_F5   698
+#define N_Fs5  740
+#define N_G5   784
+#define N_Gs5  831
+#define N_A5   880
+#define N_Bb5  932
+#define N_C6   1047
+#define N_D6   1175
+
+// Uptempo (~132 BPM) System 11-style Whirlwind storm pinball theme in D minor.
+// Easy to swap with exact MIDI-converted notes if desired: each entry is { freqHz, durationMs }.
+const NoteStep whirlwindTheme[] = {
+  // Bar 1-2: Swirling storm-gust intro arpeggio (Dm -> A7)
+  {N_D4, 115}, {N_F4, 115}, {N_A4, 115}, {N_D5, 115},
+  {N_C5, 115}, {N_Bb4, 115}, {N_A4, 115}, {N_G4, 115},
+  {N_F4, 115}, {N_G4, 115}, {N_A4, 115}, {N_Bb4, 115},
+  {N_A4, 230}, {N_E4, 115}, {N_A4, 115},
+
+  // Bar 3-4: Driving main riff (Dm -> C)
+  {N_D5, 230}, {N_D5, 115}, {N_F5, 115}, {N_E5, 230}, {N_D5, 230},
+  {N_C5, 230}, {N_C5, 115}, {N_E5, 115}, {N_D5, 230}, {N_C5, 230},
+
+  // Bar 5-6: Storm surge (Bb -> A7)
+  {N_Bb4, 230}, {N_Bb4, 115}, {N_D5, 115}, {N_C5, 115}, {N_Bb4, 115}, {N_A4, 230},
+  {N_A4, 115}, {N_Cs5, 115}, {N_E5, 115}, {N_G5, 115}, {N_E5, 230}, {N_REST, 230},
+
+  // Bar 7-8: High lead answer ("Feel the Power!" hook)
+  {N_A5, 230}, {N_G5, 115}, {N_F5, 115}, {N_E5, 230}, {N_D5, 230},
+  {N_F5, 115}, {N_E5, 115}, {N_D5, 115}, {N_C5, 115}, {N_D5, 345}, {N_REST, 115},
+
+  // Bar 9-10: Chromatic whirlwind climb (Gm -> Bb -> A7)
+  {N_G4, 115}, {N_Bb4, 115}, {N_D5, 115}, {N_G5, 115},
+  {N_F5, 115}, {N_E5, 115}, {N_D5, 115}, {N_C5, 115},
+  {N_Bb4, 115}, {N_B4, 115}, {N_C5, 115}, {N_Cs5, 115},
+  {N_D5, 115}, {N_E5, 115}, {N_F5, 115}, {N_A5, 115},
+
+  // Bar 11-12: Pinball turnaround cadence into loop
+  {N_G5, 230}, {N_F5, 115}, {N_E5, 115}, {N_D5, 230}, {N_Cs5, 230},
+  {N_A4, 115}, {N_Cs5, 115}, {N_E5, 115}, {N_A5, 230}, {N_REST, 345}
+};
+const int WHIRLWIND_THEME_LEN = sizeof(whirlwindTheme) / sizeof(whirlwindTheme[0]);
+
+volatile bool musicPlaying = false;
+volatile bool musicRestartRequested = false;
+
+void startMusic(bool restartFromBeginning) {
+  if (restartFromBeginning) {
+    musicRestartRequested = true;
+  }
+  musicPlaying = true;
+}
+
+void stopMusic() {
+  musicPlaying = false;
+}
+
+// Runs on Core 0 so e-ink SPI refreshes on Core 1 never stutter the music
+void musicTask(void* param) {
+  int noteIdx = 0;
+
+  for (;;) {
+    if (!musicPlaying) {
+      ledcWrite(SPEAKER_PIN, 0);
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+
+    if (musicRestartRequested) {
+      noteIdx = 0;
+      musicRestartRequested = false;
+    }
+
+    uint16_t freq = whirlwindTheme[noteIdx].freq;
+    uint16_t totalMs = whirlwindTheme[noteIdx].durationMs;
+    // Play 82% of step + 18% crisp staccato gap for clean pinball articulation
+    uint16_t soundMs = (freq > 0) ? (uint16_t)((totalMs * 82UL) / 100UL) : 0;
+    uint16_t gapMs   = totalMs - soundMs;
+
+    if (freq > 0 && soundMs > 0) {
+      ledcChangeFrequency(SPEAKER_PIN, freq, SPEAKER_PWM_RES);
+      ledcWrite(SPEAKER_PIN, SPEAKER_DUTY);
+
+      uint16_t elapsed = 0;
+      while (elapsed < soundMs && musicPlaying && !musicRestartRequested) {
+        uint16_t step = (soundMs - elapsed < 10) ? (soundMs - elapsed) : 10;
+        vTaskDelay(pdMS_TO_TICKS(step));
+        elapsed += step;
+      }
+    }
+
+    // Silence between notes (and keeps DC at 0V when stopped)
+    ledcWrite(SPEAKER_PIN, 0);
+
+    uint16_t gapElapsed = 0;
+    while (gapElapsed < gapMs && musicPlaying && !musicRestartRequested) {
+      uint16_t step = (gapMs - gapElapsed < 10) ? (gapMs - gapElapsed) : 10;
+      vTaskDelay(pdMS_TO_TICKS(step));
+      gapElapsed += step;
+    }
+
+    if (musicPlaying && !musicRestartRequested) {
+      noteIdx = (noteIdx + 1) % WHIRLWIND_THEME_LEN;
+    }
+  }
+}
+
+void initAudio() {
+  ledcAttach(SPEAKER_PIN, 2000, SPEAKER_PWM_RES);
+  ledcWrite(SPEAKER_PIN, 0);
+  xTaskCreatePinnedToCore(
+    musicTask,
+    "MusicTask",
+    2048,
+    NULL,
+    1,
+    NULL,
+    0 // Pin audio loop to Core 0 (Arduino loop + e-ink run on Core 1)
+  );
+}
+
 void initButton(ButtonState& btn);
 void syncButtonsAfterRefresh();
 bool wasButtonPressed(ButtonState& btn);
@@ -229,6 +382,8 @@ void setup() {
 
   initButton(btnRoll);
   initButton(btnSeason);
+  initAudio();
+  startMusic(true); // Play Whirlwind theme during pre-game setup screens
 
   display.init(115200, true, 2, false);
   display.setRotation(0); // Landscape 400x300
@@ -293,6 +448,7 @@ void loop() {
       syncButtonsAfterRefresh();
     }
     else if (seasonPressed) {
+      stopMusic(); // Stop setup theme once gameplay begins
       gameMode = MODE_PLAYING;
       currentPlayer = 1;
       rollsThisSeason = 0;
@@ -315,6 +471,7 @@ void loop() {
         lastTwisterFrameMs = millis();
         twisterAnimFramesShown++;
       } else {
+        stopMusic(); // Silence twister theme when dismissed
         gameMode = MODE_PLAYING;
         partialRefreshCount = 0;
         drawScreen(true); // Full refresh clears any animation ghosting
@@ -344,6 +501,7 @@ void loop() {
         twisterRevealedCount = 1; // Always start by showing the rolled tile first
         twisterAnimFramesShown = 1;
         partialRefreshCount = 0;
+        startMusic(true); // Start Whirlwind theme back up for the duration of the twister
         drawTwisterScreen(true); // Full refresh acts like a storm flash and clears gameplay screen
         lastTwisterFrameMs = millis();
       } else {
