@@ -24,10 +24,33 @@ GxEPD2_BW<GxEPD2_420_GDEY042T81, GxEPD2_420_GDEY042T81::HEIGHT> display(
 enum GameMode {
   MODE_SELECT_PLAYERS,
   MODE_PLACE_BLOCKERS,
+  MODE_SELECT_DIFFICULTY,
   MODE_PLAYING
 };
 
+enum Difficulty {
+  DIFF_EASY = 0,
+  DIFF_MEDIUM = 1,
+  DIFF_HARD = 2
+};
+
+struct DifficultyConfig {
+  const char* label;
+  int maxYear;
+  float k;
+  int l1Start, l1End;
+  int l2Start, l2End;
+  int l3Start, l3End;
+};
+
+const DifficultyConfig difficultyConfigs[3] = {
+  {"EASY",   10, 0.85f, 10,  25, 25,  50, 50, 100},
+  {"MEDIUM", 15, 0.55f, 15,  50, 35, 100, 65, 200},
+  {"HARD",   20, 0.40f, 20, 100, 45, 200, 85, 400}
+};
+
 GameMode gameMode = MODE_SELECT_PLAYERS;
+Difficulty difficulty = DIFF_EASY;
 int numPlayers = 2;          // 2, 3, or 4 players
 int currentPlayer = 1;       // 1..numPlayers
 int rollsThisSeason = 0;     // Counts how many players have rolled this season
@@ -51,7 +74,7 @@ int historyCount = 1;
 int cornChange = 0;
 int soyChange = 0;
 
-// House Upgrade Prices (S-Curve from Year 1 to Year 10)
+// House Upgrade Prices (S-Curve scaled by selected difficulty)
 int houseL1 = 10;
 int houseL2 = 25;
 int houseL3 = 50;
@@ -162,6 +185,19 @@ void loop() {
       syncButtonsAfterRefresh();
     }
     else if (seasonPressed) {
+      gameMode = MODE_SELECT_DIFFICULTY;
+      partialRefreshCount = 0;
+      drawDifficultyScreen(true);
+      syncButtonsAfterRefresh();
+    }
+  }
+  else if (gameMode == MODE_SELECT_DIFFICULTY) {
+    if (rollPressed) {
+      difficulty = static_cast<Difficulty>((static_cast<int>(difficulty) + 1) % 3);
+      updateDifficultyDisplay();
+      syncButtonsAfterRefresh();
+    }
+    else if (seasonPressed) {
       gameMode = MODE_PLAYING;
       currentPlayer = 1;
       rollsThisSeason = 0;
@@ -208,23 +244,24 @@ void handleRollPress() {
   }
 }
 
-int calcSCurvePrice(int year, int startPrice, int endPrice) {
+int calcSCurvePrice(int year, int maxYear, float k, int startPrice, int endPrice) {
   if (year <= 1) return startPrice;
-  if (year >= 10) return endPrice;
+  if (year >= maxYear) return endPrice;
 
-  float k = 0.85;
-  float raw    = 1.0 / (1.0 + exp(-k * (year - 5.5)));
-  float rawMin = 1.0 / (1.0 + exp(-k * (1.0 - 5.5)));
-  float rawMax = 1.0 / (1.0 + exp(-k * (10.0 - 5.5)));
+  float mid    = (1.0f + maxYear) / 2.0f;
+  float raw    = 1.0f / (1.0f + exp(-k * (year - mid)));
+  float rawMin = 1.0f / (1.0f + exp(-k * (1.0f - mid)));
+  float rawMax = 1.0f / (1.0f + exp(-k * (maxYear - mid)));
 
   float norm = (raw - rawMin) / (rawMax - rawMin);
   return round(startPrice + (endPrice - startPrice) * norm);
 }
 
 void updateHousePrices() {
-  houseL1 = calcSCurvePrice(currentYear, 10, 50);
-  houseL2 = calcSCurvePrice(currentYear, 25, 100);
-  houseL3 = calcSCurvePrice(currentYear, 50, 200);
+  const DifficultyConfig& cfg = difficultyConfigs[difficulty];
+  houseL1 = calcSCurvePrice(currentYear, cfg.maxYear, cfg.k, cfg.l1Start, cfg.l1End);
+  houseL2 = calcSCurvePrice(currentYear, cfg.maxYear, cfg.k, cfg.l2Start, cfg.l2End);
+  houseL3 = calcSCurvePrice(currentYear, cfg.maxYear, cfg.k, cfg.l3Start, cfg.l3End);
 }
 
 void advanceSeason() {
@@ -285,6 +322,16 @@ void updateBlockerDisplay() {
   }
 }
 
+void updateDifficultyDisplay() {
+  partialRefreshCount++;
+  if (partialRefreshCount >= 8) {
+    partialRefreshCount = 0;
+    drawDifficultyScreen(true);
+  } else {
+    drawDifficultyScreen(false);
+  }
+}
+
 void printCentered(const char* text, int centerX, int baselineY) {
   int16_t x1, y1;
   uint16_t w, h;
@@ -308,8 +355,7 @@ void drawSetupScreen(bool fullRefresh) {
     display.drawRoundRect(16, 16, 368, 268, 10, GxEPD_BLACK);
 
     display.setFont(&FreeSansBold18pt7b);
-    display.setCursor(78, 72);
-    display.print("SELECT PLAYERS");
+    printCentered("SELECT PLAYERS", 200, 70);
     display.drawFastHLine(40, 88, 320, GxEPD_BLACK);
 
     for (int p = 2; p <= 4; p++) {
@@ -387,6 +433,73 @@ void drawBlockerScreen(bool fullRefresh) {
 
     display.setFont(&FreeSansBold9pt7b);
     printCentered("ROLL BUTTON:  Roll Next Blocker", 200, 244);
+    printCentered("SEASON BUTTON:  Select Difficulty", 200, 268);
+
+  } while (display.nextPage());
+}
+
+void drawDifficultyScreen(bool fullRefresh) {
+  if (fullRefresh) {
+    display.setFullWindow();
+  } else {
+    display.setPartialWindow(0, 0, display.width(), display.height());
+  }
+
+  const DifficultyConfig& activeCfg = difficultyConfigs[difficulty];
+
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+
+    display.drawRoundRect(16, 16, 368, 268, 10, GxEPD_BLACK);
+
+    display.setFont(&FreeSansBold18pt7b);
+    printCentered("DIFFICULTY", 200, 64);
+    display.drawFastHLine(40, 78, 320, GxEPD_BLACK);
+
+    // Three side-by-side option cards: EASY, MEDIUM, HARD
+    for (int d = 0; d < 3; d++) {
+      int bx = 32 + (d * 116);
+      int by = 92;
+      int bw = 104;
+      int bh = 62;
+
+      if (d == static_cast<int>(difficulty)) {
+        display.fillRoundRect(bx, by, bw, bh, 8, GxEPD_BLACK);
+        display.setTextColor(GxEPD_WHITE);
+      } else {
+        display.drawRoundRect(bx, by, bw, bh, 8, GxEPD_BLACK);
+        display.setTextColor(GxEPD_BLACK);
+      }
+
+      display.setFont(&FreeSansBold9pt7b);
+      printCentered(difficultyConfigs[d].label, bx + (bw / 2), by + 27);
+
+      char yrsBuf[16];
+      snprintf(yrsBuf, sizeof(yrsBuf), "%d YRS", difficultyConfigs[d].maxYear);
+      printCentered(yrsBuf, bx + (bw / 2), by + 49);
+    }
+
+    // Preview of house upgrade price range for the selected difficulty
+    display.setTextColor(GxEPD_BLACK);
+    display.setFont(&FreeSansBold9pt7b);
+
+    char headerBuf[36];
+    snprintf(headerBuf, sizeof(headerBuf), "HOUSES (Y1 -> Y%d)", activeCfg.maxYear);
+    printCentered(headerBuf, 200, 178);
+
+    char pricesBuf[48];
+    snprintf(pricesBuf, sizeof(pricesBuf), "L1:$%d-%d L2:$%d-%d L3:$%d-%d",
+             activeCfg.l1Start, activeCfg.l1End,
+             activeCfg.l2Start, activeCfg.l2End,
+             activeCfg.l3Start, activeCfg.l3End);
+    printCentered(pricesBuf, 200, 202);
+
+    display.drawFastHLine(40, 218, 320, GxEPD_BLACK);
+
+    display.setFont(&FreeSansBold9pt7b);
+    printCentered("ROLL BUTTON:  Change Difficulty", 200, 244);
     printCentered("SEASON BUTTON:  Start Game", 200, 268);
 
   } while (display.nextPage());
@@ -473,8 +586,8 @@ void drawScreen(bool fullRefresh) {
     display.drawRect(0, 0, 400, 48, GxEPD_BLACK);
     display.setFont(&FreeSansBold9pt7b);
 
-    int seasonX[4] = {8, 86, 166, 254};
-    int seasonW[4] = {74, 76, 84, 56};
+    int seasonX[4] = {7, 95, 177, 272};
+    int seasonW[4] = {84, 78, 91, 55};
 
     for (int i = 0; i < 4; i++) {
       if (i == currentSeason) {
@@ -483,21 +596,16 @@ void drawScreen(bool fullRefresh) {
       } else {
         display.setTextColor(GxEPD_BLACK);
       }
-      display.setCursor(seasonX[i] + 6, 29);
-      display.print(seasons[i]);
+      printCentered(seasons[i], seasonX[i] + (seasonW[i] / 2), 30);
     }
 
     display.setTextColor(GxEPD_BLACK);
-    display.drawFastVLine(318, 0, 48, GxEPD_BLACK);
-    display.setCursor(326, 20);
-    display.print("YEAR");
+    display.drawFastVLine(334, 0, 48, GxEPD_BLACK);
+    printCentered("YEAR", 367, 20);
     display.setFont(&FreeSansBold12pt7b);
-    if (currentYear >= 10) {
-      display.setCursor(338, 41);
-    } else {
-      display.setCursor(344, 41);
-    }
-    display.print(currentYear);
+    char yearBuf[8];
+    snprintf(yearBuf, sizeof(yearBuf), "%d", currentYear);
+    printCentered(yearBuf, 367, 42);
 
     // --- 2. LEFT ZONE: ACTIVE PLAYER & CLEAN 2d10 ROLL (y: 54..260) ---
     display.drawRoundRect(6, 54, 176, 206, 8, GxEPD_BLACK);
