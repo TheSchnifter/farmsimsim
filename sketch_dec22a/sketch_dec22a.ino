@@ -23,9 +23,11 @@ GxEPD2_BW<GxEPD2_420_GDEY042T81, GxEPD2_420_GDEY042T81::HEIGHT> display(
 // Setup & Turn State
 enum GameMode {
   MODE_SELECT_PLAYERS,
-  MODE_PLACE_BLOCKERS,
   MODE_SELECT_DIFFICULTY,
-  MODE_PLAYING
+  MODE_SELECT_TWISTER,
+  MODE_PLACE_BLOCKERS,
+  MODE_PLAYING,
+  MODE_TWISTER
 };
 
 enum Difficulty {
@@ -49,8 +51,86 @@ const DifficultyConfig difficultyConfigs[3] = {
   {"HARD",   20, 0.40f, 20, 100, 45, 200, 85, 400}
 };
 
+enum TwisterMode {
+  TWISTER_NONE = 0,
+  TWISTER_EASY = 1,
+  TWISTER_MEDIUM = 2,
+  TWISTER_HARD = 3,
+  TWISTER_EXTREME = 4
+};
+
+#define TWISTER_MODE_COUNT 5
+
+struct TwisterConfig {
+  const char* boxLabel;
+  const char* stateName;
+  const char* rateSummary;
+  const char* tileSummary;
+  int twisterChance;  // Percent chance (0..100) per player gameplay roll
+  int maxExtraTiles;  // Additional tiles destroyed beyond the rolled tile (0..5)
+};
+
+const TwisterConfig twisterConfigs[TWISTER_MODE_COUNT] = {
+  {"NONE", "CALIFORNIA",   "0% PER ROLL", "NO TWISTERS",   0, 0},
+  {"EASY", "WISCONSIN",    "1% PER ROLL", "1 ROLLED TILE", 1, 0},
+  {"MED",  "PENNSYLVANIA", "2% PER ROLL", "1-4 TILES",     2, 3},
+  {"HARD", "LOUISIANA",    "4% PER ROLL", "1-6 TILES",     4, 5},
+  {"EXT",  "OKLAHOMA",     "8% PER ROLL", "1-6 TILES",     8, 5}
+};
+
+// 48x28 pixel map of the contiguous United States
+// '.' = outside US, '#' = other US land
+// '0'=California, '1'=Wisconsin, '2'=Pennsylvania, '3'=Louisiana, '4'=Oklahoma
+#define US_MAP_W 48
+#define US_MAP_H 28
+const char usPixelMap[US_MAP_H][US_MAP_W + 1] = {
+  ".............................................##.",
+  "...###......................................###.",
+  "..########################..................###.",
+  "..#########################...##...........####.",
+  "..##########################.####.........#####.",
+  "..#########################111.##.......#######.",
+  "..########################1111.###.....#######..",
+  "..########################1111.####...#######...",
+  "..########################1111.####.2#######....",
+  ".000#######################111.####22222###.....",
+  ".000###############################22222###.....",
+  ".0000##############################22222##......",
+  "..0000###################################.......",
+  "..0000###################################.......",
+  "...0000#################################........",
+  "...0000############44444444############.........",
+  "....0000##############44444###########..........",
+  "....0000##############44444##########...........",
+  ".....0000###########################............",
+  "......000##################333#####.............",
+  "............###############333######............",
+  "................###########3333#######..........",
+  ".................##########3333...#####.........",
+  "..................#######..........####.........",
+  "....................#####...........####........",
+  ".....................###.............###........",
+  "......................##..............###.......",
+  ".......................................##......."
+};
+
+// Twister Event State
+#define MAX_TWISTER_TILES 6
+#define TWISTER_OUTBREAK_MAX_TILES 4
+const unsigned long TWISTER_FRAME_INTERVAL_MS = 750;
+const int TWISTER_MAX_ANIM_FRAMES = 30; // Auto-pause after ~30 frames to protect e-ink panel
+
+int twisterTileX[MAX_TWISTER_TILES];
+int twisterTileY[MAX_TWISTER_TILES];
+int twisterTileCount = 0;
+int twisterRevealedCount = 0;
+int twisterFrame = 0;
+int twisterAnimFramesShown = 0;
+unsigned long lastTwisterFrameMs = 0;
+
 GameMode gameMode = MODE_SELECT_PLAYERS;
 Difficulty difficulty = DIFF_EASY;
+TwisterMode twisterMode = TWISTER_EASY;
 int numPlayers = 2;          // 2, 3, or 4 players
 int currentPlayer = 1;       // 1..numPlayers
 int rollsThisSeason = 0;     // Counts how many players have rolled this season
@@ -169,6 +249,34 @@ void loop() {
       syncButtonsAfterRefresh();
     }
     else if (seasonPressed) {
+      gameMode = MODE_SELECT_DIFFICULTY;
+      partialRefreshCount = 0;
+      drawDifficultyScreen(true);
+      syncButtonsAfterRefresh();
+    }
+  }
+  else if (gameMode == MODE_SELECT_DIFFICULTY) {
+    if (rollPressed) {
+      difficulty = static_cast<Difficulty>((static_cast<int>(difficulty) + 1) % 3);
+      updateDifficultyDisplay();
+      syncButtonsAfterRefresh();
+    }
+    else if (seasonPressed) {
+      gameMode = MODE_SELECT_TWISTER;
+      // Default twister preset to match chosen difficulty (still freely changeable to NONE/EASY/MED/HARD)
+      twisterMode = static_cast<TwisterMode>(static_cast<int>(difficulty) + 1);
+      partialRefreshCount = 0;
+      drawTwisterSelectScreen(true);
+      syncButtonsAfterRefresh();
+    }
+  }
+  else if (gameMode == MODE_SELECT_TWISTER) {
+    if (rollPressed) {
+      twisterMode = static_cast<TwisterMode>((static_cast<int>(twisterMode) + 1) % TWISTER_MODE_COUNT);
+      updateTwisterSelectDisplay();
+      syncButtonsAfterRefresh();
+    }
+    else if (seasonPressed) {
       gameMode = MODE_PLACE_BLOCKERS;
       blockerRollCount = 0;
       die1 = 0;
@@ -185,19 +293,6 @@ void loop() {
       syncButtonsAfterRefresh();
     }
     else if (seasonPressed) {
-      gameMode = MODE_SELECT_DIFFICULTY;
-      partialRefreshCount = 0;
-      drawDifficultyScreen(true);
-      syncButtonsAfterRefresh();
-    }
-  }
-  else if (gameMode == MODE_SELECT_DIFFICULTY) {
-    if (rollPressed) {
-      difficulty = static_cast<Difficulty>((static_cast<int>(difficulty) + 1) % 3);
-      updateDifficultyDisplay();
-      syncButtonsAfterRefresh();
-    }
-    else if (seasonPressed) {
       gameMode = MODE_PLAYING;
       currentPlayer = 1;
       rollsThisSeason = 0;
@@ -210,11 +305,49 @@ void loop() {
       syncButtonsAfterRefresh();
     }
   }
+  else if (gameMode == MODE_TWISTER) {
+    // Roll button skips remaining suspense reveal first, then dismisses WITHOUT advancing the turn
+    if (rollPressed) {
+      if (twisterRevealedCount < twisterTileCount) {
+        twisterRevealedCount = twisterTileCount;
+        twisterFrame = (twisterFrame + 1) % 3;
+        drawTwisterScreen(false);
+        lastTwisterFrameMs = millis();
+        twisterAnimFramesShown++;
+      } else {
+        gameMode = MODE_PLAYING;
+        partialRefreshCount = 0;
+        drawScreen(true); // Full refresh clears any animation ghosting
+      }
+      syncButtonsAfterRefresh();
+    }
+    else if (twisterAnimFramesShown < TWISTER_MAX_ANIM_FRAMES &&
+             (millis() - lastTwisterFrameMs >= TWISTER_FRAME_INTERVAL_MS)) {
+      twisterFrame = (twisterFrame + 1) % 3;
+      if (twisterRevealedCount < twisterTileCount) {
+        twisterRevealedCount++; // Reveal one additional destroyed tile per frame for suspense
+      }
+      drawTwisterScreen(false);
+      lastTwisterFrameMs = millis();
+      twisterAnimFramesShown++;
+      syncButtonsAfterRefresh();
+    }
+  }
   else {
     // Roll button ONLY works until all players have rolled this season
     if (rollPressed && !seasonRollsDone) {
       handleRollPress();
-      updateDisplay();
+      if (maybeTriggerTwister()) {
+        gameMode = MODE_TWISTER;
+        twisterFrame = 0;
+        twisterRevealedCount = 1; // Always start by showing the rolled tile first
+        twisterAnimFramesShown = 1;
+        partialRefreshCount = 0;
+        drawTwisterScreen(true); // Full refresh acts like a storm flash and clears gameplay screen
+        lastTwisterFrameMs = millis();
+      } else {
+        updateDisplay();
+      }
       syncButtonsAfterRefresh();
     }
     // Next Season button ONLY works once all players have rolled this season
@@ -242,6 +375,74 @@ void handleRollPress() {
   if (rollsThisSeason >= numPlayers) {
     seasonRollsDone = true; // Lock Roll button until Next Season is pressed
   }
+}
+
+bool isTwisterTileListed(int x, int y) {
+  for (int i = 0; i < twisterTileCount; i++) {
+    if (twisterTileX[i] == x && twisterTileY[i] == y) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool maybeTriggerTwister() {
+  const TwisterConfig& cfg = twisterConfigs[twisterMode];
+  if (cfg.twisterChance <= 0) return false;
+  if ((int)(esp_random() % 100) >= cfg.twisterChance) return false;
+
+  // Tile 0 is always the rolled tile (die1, die2) on the 10x10 board
+  twisterTileX[0] = die1;
+  twisterTileY[0] = die2;
+  twisterTileCount = 1;
+
+  if (cfg.maxExtraTiles > 0) {
+    int extra = esp_random() % (cfg.maxExtraTiles + 1); // 0..maxExtraTiles
+    bool contiguous = (esp_random() % 2 == 0);          // 50/50 path vs random across map
+
+    static const int8_t dx[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+    static const int8_t dy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+
+    for (int step = 0; step < extra && twisterTileCount < MAX_TWISTER_TILES; step++) {
+      if (contiguous) {
+        int candX[8];
+        int candY[8];
+        int candCount = 0;
+
+        // Try extending from the most recently added tile (fall back to earlier tiles if boxed in)
+        for (int anchor = twisterTileCount - 1; anchor >= 0 && candCount == 0; anchor--) {
+          for (int dir = 0; dir < 8; dir++) {
+            int nx = twisterTileX[anchor] + dx[dir];
+            int ny = twisterTileY[anchor] + dy[dir];
+            if (nx >= 1 && nx <= 10 && ny >= 1 && ny <= 10 && !isTwisterTileListed(nx, ny)) {
+              candX[candCount] = nx;
+              candY[candCount] = ny;
+              candCount++;
+            }
+          }
+        }
+
+        if (candCount > 0) {
+          int pick = esp_random() % candCount;
+          twisterTileX[twisterTileCount] = candX[pick];
+          twisterTileY[twisterTileCount] = candY[pick];
+          twisterTileCount++;
+        }
+      } else {
+        int rx, ry;
+        do {
+          rx = (esp_random() % 10) + 1;
+          ry = (esp_random() % 10) + 1;
+        } while (isTwisterTileListed(rx, ry));
+
+        twisterTileX[twisterTileCount] = rx;
+        twisterTileY[twisterTileCount] = ry;
+        twisterTileCount++;
+      }
+    }
+  }
+
+  return true;
 }
 
 int calcSCurvePrice(int year, int maxYear, float k, int startPrice, int endPrice) {
@@ -332,6 +533,16 @@ void updateDifficultyDisplay() {
   }
 }
 
+void updateTwisterSelectDisplay() {
+  partialRefreshCount++;
+  if (partialRefreshCount >= 8) {
+    partialRefreshCount = 0;
+    drawTwisterSelectScreen(true);
+  } else {
+    drawTwisterSelectScreen(false);
+  }
+}
+
 void printCentered(const char* text, int centerX, int baselineY) {
   int16_t x1, y1;
   uint16_t w, h;
@@ -375,10 +586,8 @@ void drawSetupScreen(bool fullRefresh) {
 
     display.setTextColor(GxEPD_BLACK);
     display.setFont(&FreeSansBold9pt7b);
-    display.setCursor(62, 226);
-    display.print("ROLL BUTTON:  Change Players");
-    display.setCursor(62, 254);
-    display.print("SEASON BUTTON:  Place Blockers");
+    printCentered("ROLL BUTTON:  Change Players", 200, 226);
+    printCentered("SEASON BUTTON:  Select Difficulty", 200, 254);
 
   } while (display.nextPage());
 }
@@ -433,7 +642,7 @@ void drawBlockerScreen(bool fullRefresh) {
 
     display.setFont(&FreeSansBold9pt7b);
     printCentered("ROLL BUTTON:  Roll Next Blocker", 200, 244);
-    printCentered("SEASON BUTTON:  Select Difficulty", 200, 268);
+    printCentered("SEASON BUTTON:  Start Game", 200, 268);
 
   } while (display.nextPage());
 }
@@ -500,7 +709,379 @@ void drawDifficultyScreen(bool fullRefresh) {
 
     display.setFont(&FreeSansBold9pt7b);
     printCentered("ROLL BUTTON:  Change Difficulty", 200, 244);
-    printCentered("SEASON BUTTON:  Start Game", 200, 268);
+    printCentered("SEASON BUTTON:  Select Twister", 200, 268);
+
+  } while (display.nextPage());
+}
+
+void drawUSMapWithState(int x0, int y0, int scale, int stateDigit) {
+  char targetChar = '0' + stateDigit;
+  for (int my = 0; my < US_MAP_H; my++) {
+    for (int mx = 0; mx < US_MAP_W; mx++) {
+      char c = usPixelMap[my][mx];
+      if (c == '.') continue;
+
+      int px = x0 + (mx * scale);
+      int py = y0 + (my * scale);
+
+      if (c == targetChar) {
+        display.fillRect(px, py, scale, scale, GxEPD_BLACK);
+      } else {
+        bool up    = (my == 0)            || (usPixelMap[my - 1][mx] == '.');
+        bool down  = (my == US_MAP_H - 1) || (usPixelMap[my + 1][mx] == '.');
+        bool left  = (mx == 0)            || (usPixelMap[my][mx - 1] == '.');
+        bool right = (mx == US_MAP_W - 1) || (usPixelMap[my][mx + 1] == '.');
+
+        if (up)    display.fillRect(px, py, scale, 2, GxEPD_BLACK);
+        if (down)  display.fillRect(px, py + scale - 2, scale, 2, GxEPD_BLACK);
+        if (left)  display.fillRect(px, py, 2, scale, GxEPD_BLACK);
+        if (right) display.fillRect(px + scale - 2, py, 2, scale, GxEPD_BLACK);
+      }
+    }
+  }
+}
+
+void drawTwisterSelectScreen(bool fullRefresh) {
+  if (fullRefresh) {
+    display.setFullWindow();
+  } else {
+    display.setPartialWindow(0, 0, display.width(), display.height());
+  }
+
+  const TwisterConfig& activeCfg = twisterConfigs[twisterMode];
+
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+
+    display.drawRoundRect(16, 16, 368, 268, 10, GxEPD_BLACK);
+
+    display.setFont(&FreeSansBold18pt7b);
+    printCentered("TWISTER MODE", 200, 54);
+    display.drawFastHLine(40, 63, 320, GxEPD_BLACK);
+
+    // Five side-by-side option cards: NONE, EASY, MED, HARD, EXT
+    for (int t = 0; t < TWISTER_MODE_COUNT; t++) {
+      int bx = 28 + (t * 70);
+      int by = 70;
+      int bw = 64;
+      int bh = 48;
+
+      if (t == static_cast<int>(twisterMode)) {
+        display.fillRoundRect(bx, by, bw, bh, 7, GxEPD_BLACK);
+        display.setTextColor(GxEPD_WHITE);
+      } else {
+        display.drawRoundRect(bx, by, bw, bh, 7, GxEPD_BLACK);
+        display.setTextColor(GxEPD_BLACK);
+      }
+
+      display.setFont(&FreeSansBold9pt7b);
+      printCentered(twisterConfigs[t].boxLabel, bx + (bw / 2), by + 20);
+
+      char pctBuf[12];
+      snprintf(pctBuf, sizeof(pctBuf), "%d%%", twisterConfigs[t].twisterChance);
+      printCentered(pctBuf, bx + (bw / 2), by + 40);
+    }
+
+    // Left: 48x28 contiguous US pixel map (144x84 px) with active state highlighted
+    drawUSMapWithState(28, 130, 3, static_cast<int>(twisterMode));
+
+    // Right: State badge + twister probability & tile summary
+    display.fillRoundRect(194, 134, 168, 26, 5, GxEPD_BLACK);
+    display.setTextColor(GxEPD_WHITE);
+    display.setFont(&FreeSansBold9pt7b);
+    printCentered(activeCfg.stateName, 278, 153);
+
+    display.setTextColor(GxEPD_BLACK);
+    printCentered(activeCfg.rateSummary, 278, 184);
+    printCentered(activeCfg.tileSummary, 278, 208);
+
+    display.drawFastHLine(40, 224, 320, GxEPD_BLACK);
+
+    display.setFont(&FreeSansBold9pt7b);
+    printCentered("ROLL BUTTON:  Change Twister", 200, 246);
+    printCentered("SEASON BUTTON:  Place Blockers", 200, 270);
+
+  } while (display.nextPage());
+}
+
+void drawPixelBlock(int gx, int gy, uint16_t color) {
+  display.fillRect(gx * 4, gy * 4, 4, 4, color);
+}
+
+// Tiny 8x6 pixel-art flying cow silhouette (2x2 px per sprite pixel = 16x12 px)
+void drawPixelCow(int x, int y, bool flipX) {
+  static const uint8_t cowSprite[6] = {
+    0b01111010, // body + head
+    0b11011111, // tail + spotted back + snout
+    0b01110110, // belly + neck
+    0b01111100, // underside
+    0b01000100, // legs
+    0b10000010  // hooves kicked out in the wind
+  };
+  for (int row = 0; row < 6; row++) {
+    for (int col = 0; col < 8; col++) {
+      int bit = flipX ? col : (7 - col);
+      if (cowSprite[row] & (1 << bit)) {
+        display.fillRect(x + (col * 2), y + (row * 2), 2, 2, GxEPD_BLACK);
+      }
+    }
+  }
+}
+
+void drawPixelTwisterBackground(int frame) {
+  // 1. Churning pixel-art storm cloud deck across top (400x300 = 100x75 of 4x4 blocks)
+  for (int gx = 0; gx < 100; gx++) {
+    int shiftX = gx + (frame * 3);
+    int wave = (int)(2.5f * sinf(shiftX * 0.28f) + 1.5f * cosf(shiftX * 0.13f));
+    int cloudBottom = 9 + wave; // y ~ 24..52 px
+    if (gx < 34) {
+      cloudBottom += 2; // Thicker supercell wall cloud over the funnel
+    }
+
+    for (int gy = 0; gy < cloudBottom; gy++) {
+      // Solid storm core with dithered lower fringe
+      if (gy < cloudBottom - 2 || ((gx + gy + frame) % 2 == 0)) {
+        drawPixelBlock(gx, gy, GxEPD_BLACK);
+      }
+    }
+  }
+
+  // 2. Jagged pixel-art lightning bolt (alternates position/visibility across frames)
+  if (frame == 1) {
+    static const int8_t boltX[7] = {5, 4, 6, 4, 5, 3, 4};
+    for (int i = 0; i < 7; i++) {
+      drawPixelBlock(boltX[i], 10 + i * 2, GxEPD_BLACK);
+      drawPixelBlock(boltX[i], 11 + i * 2, GxEPD_BLACK);
+    }
+  } else if (frame == 2) {
+    static const int8_t boltX[6] = {94, 93, 95, 93, 94, 92};
+    for (int i = 0; i < 6; i++) {
+      drawPixelBlock(boltX[i], 9 + i * 2, GxEPD_BLACK);
+      drawPixelBlock(boltX[i], 10 + i * 2, GxEPD_BLACK);
+    }
+  }
+
+  // 3. Animated swirling pixel-art tornado funnel on the left (gy = 7..67, tucked into cloud)
+  float phase = frame * 2.094395f; // 2*PI/3 for seamless 3-frame GIF loop
+  for (int gy = 7; gy <= 67; gy++) {
+    float t = (float)(gy - 7) / 60.0f; // 0 inside cloud base -> 1 at ground
+    // Taper from wide wall-cloud mouth (halfW=14 blocks) to tight tip (halfW=2 blocks)
+    float halfW = 14.0f * powf(1.0f - t, 1.4f) + 2.0f;
+    // Dramatic swaying S-bend + per-frame snake oscillation
+    float center = 14.5f + 3.0f * sinf(t * 4.4f + phase) - (t * 2.2f);
+
+    int left  = (int)roundf(center - halfW);
+    int right = (int)roundf(center + halfW);
+    if (left < 0) left = 0;
+    if (right > 99) right = 99;
+
+    for (int gx = left; gx <= right; gx++) {
+      bool onEdge = (gx == left || gx == right);
+      // Steep diagonal spinning vortex bands shift across the 3 frames
+      bool swirlHighlight = (gy >= 11) && (((gx + (gy / 2) + frame * 2) % 5) == 0) && !onEdge;
+      if (!swirlHighlight) {
+        drawPixelBlock(gx, gy, GxEPD_BLACK);
+      }
+    }
+
+    // Horizontal wind-ring pixels spinning off the funnel edges
+    if (gy >= 12 && ((gy + frame * 2) % 6 == 0)) {
+      if (left >= 2) drawPixelBlock(left - 2, gy, GxEPD_BLACK);
+      if (right <= 97) drawPixelBlock(right + 2, gy, GxEPD_BLACK);
+    }
+  }
+
+  // 4. Touchdown dust vortex & ground prairie line along the bottom (gy = 64..74)
+  int baseCenter = 12 + (frame - 1);
+  for (int gy = 64; gy < 75; gy++) {
+    int spread = 6 + (gy - 64) * 2;
+    for (int gx = baseCenter - spread; gx <= baseCenter + spread; gx++) {
+      if (gx >= 0 && gx < 100 && ((gx + gy + frame) % 2 == 0)) {
+        drawPixelBlock(gx, gy, GxEPD_BLACK);
+      }
+    }
+  }
+
+  // Ground horizon strip with blowing debris across full bottom
+  for (int gx = 0; gx < 100; gx++) {
+    drawPixelBlock(gx, 73, GxEPD_BLACK);
+    if (((gx + frame * 2) % 3) != 0) {
+      drawPixelBlock(gx, 74, GxEPD_BLACK);
+    }
+  }
+
+  // 5. Orbiting pixel-art debris chunks + tiny flying cow
+  static const int8_t debrisX[3][6] = {
+    {2, 26, 4, 24, 34, 62},
+    {4, 24, 2, 26, 42, 74},
+    {1, 27, 5, 22, 50, 86}
+  };
+  static const int8_t debrisY[3][6] = {
+    {22, 30, 48, 56, 70, 69},
+    {18, 36, 44, 60, 69, 71},
+    {26, 26, 52, 52, 71, 69}
+  };
+  for (int i = 0; i < 6; i++) {
+    drawPixelBlock(debrisX[frame][i], debrisY[frame][i], GxEPD_BLACK);
+    if (i % 2 == 0) {
+      drawPixelBlock(debrisX[frame][i] + 1, debrisY[frame][i], GxEPD_BLACK);
+    }
+  }
+
+  // Flying cow orbiting the funnel!
+  static const int cowPosX[3] = {8, 86, 16};
+  static const int cowPosY[3] = {124, 152, 186};
+  drawPixelCow(cowPosX[frame], cowPosY[frame], frame == 1);
+
+  // Wind streaks along right margin
+  for (int i = 0; i < 4; i++) {
+    int sy = 64 + i * 52 + (frame * 12);
+    if (sy < 260) {
+      display.fillRect(393, sy, 6, 3, GxEPD_BLACK);
+    }
+  }
+}
+
+void drawTwisterScreen(bool fullRefresh) {
+  if (fullRefresh) {
+    display.setFullWindow();
+  } else {
+    display.setPartialWindow(0, 0, display.width(), display.height());
+  }
+
+  const int visibleCount = (twisterRevealedCount > twisterTileCount)
+                             ? twisterTileCount
+                             : twisterRevealedCount;
+
+  // Dynamic banner escalates live as additional tiles are revealed:
+  //   1 tile    -> TWISTER!
+  //   2-4 tiles -> TWISTER OUTBREAK
+  //   5-6 tiles -> TWISTER SUPER OUTBREAK
+  const char* bannerTitle;
+  bool useCompactBannerFont = false;
+  if (visibleCount <= 1) {
+    bannerTitle = "TWISTER!";
+  } else if (visibleCount <= TWISTER_OUTBREAK_MAX_TILES) {
+    bannerTitle = "TWISTER OUTBREAK";
+  } else {
+    bannerTitle = "TWISTER SUPER OUTBREAK";
+    useCompactBannerFont = true;
+  }
+
+  display.firstPage();
+  do {
+    display.fillScreen(GxEPD_WHITE);
+    display.setTextColor(GxEPD_BLACK);
+
+    // Background: 3-frame animated pixel-art twister storm
+    drawPixelTwisterBackground(twisterFrame);
+
+    // Foreground destruction card floating over the storm (x: 108..392, y: 44..266)
+    const int cx = 108;
+    const int cy = 44;
+    const int cw = 284;
+    const int ch = 222;
+    const int cardCenterX = cx + (cw / 2); // 250
+
+    // Drop shadow + white halo + thick border
+    display.fillRoundRect(cx + 4, cy + 4, cw, ch, 8, GxEPD_BLACK);
+    display.fillRoundRect(cx - 2, cy - 2, cw + 4, ch + 4, 10, GxEPD_WHITE);
+    display.drawRoundRect(cx, cy, cw, ch, 8, GxEPD_BLACK);
+    display.drawRoundRect(cx + 1, cy + 1, cw - 2, ch - 2, 7, GxEPD_BLACK);
+
+    // Inverted banner bar at top of foreground card
+    display.fillRoundRect(cx + 4, cy + 4, cw - 8, 30, 5, GxEPD_BLACK);
+    display.setTextColor(GxEPD_WHITE);
+    if (useCompactBannerFont) {
+      display.setFont(&FreeSansBold9pt7b);
+      printCentered(bannerTitle, cardCenterX, cy + 25);
+    } else {
+      display.setFont(&FreeSansBold12pt7b);
+      printCentered(bannerTitle, cardCenterX, cy + 27);
+    }
+    display.setTextColor(GxEPD_BLACK);
+
+    // --- LEFT SIDE OF CARD: MINI 10x10 BOARD MAP ---
+    const int gx = 132;
+    const int gy = 100;
+    const int cell = 11;
+    const int gridSize = cell * 10; // 110x110 px
+
+    // Tiny axis labels (1..10) so players can match their physical 10x10 board
+    display.setFont();
+    display.setCursor(gx + 3, gy - 9);
+    display.print("1");
+    display.setCursor(gx + (4 * cell) + 3, gy - 9);
+    display.print("5");
+    display.setCursor(gx + (9 * cell) - 1, gy - 9);
+    display.print("10");
+
+    display.setCursor(gx - 8, gy + 2);
+    display.print("1");
+    display.setCursor(gx - 8, gy + (4 * cell) + 2);
+    display.print("5");
+    display.setCursor(gx - 14, gy + (9 * cell) + 2);
+    display.print("10");
+
+    // Draw 10x10 grid frame and lines
+    display.drawRect(gx, gy, gridSize + 1, gridSize + 1, GxEPD_BLACK);
+    for (int i = 1; i < 10; i++) {
+      display.drawFastVLine(gx + i * cell, gy, gridSize, GxEPD_BLACK);
+      display.drawFastHLine(gx, gy + i * cell, gridSize, GxEPD_BLACK);
+    }
+
+    // Highlight revealed destroyed tiles in solid black with a white X
+    for (int i = 0; i < visibleCount; i++) {
+      int tx = gx + (twisterTileX[i] - 1) * cell;
+      int ty = gy + (twisterTileY[i] - 1) * cell;
+      display.fillRect(tx + 1, ty + 1, cell - 1, cell - 1, GxEPD_BLACK);
+      display.drawLine(tx + 2, ty + 2, tx + cell - 2, ty + cell - 2, GxEPD_WHITE);
+      display.drawLine(tx + cell - 2, ty + 2, tx + 2, ty + cell - 2, GxEPD_WHITE);
+    }
+
+    // --- RIGHT SIDE OF CARD: TRIGGER ROLL & DESTROYED TILE COORDINATES ---
+    const int rightCenterX = 319;
+    char buf[28];
+
+    display.setFont(&FreeSansBold9pt7b);
+    snprintf(buf, sizeof(buf), "P%d: %d + %d", currentPlayer, die1, die2);
+    printCentered(buf, rightCenterX, 102);
+
+    display.drawFastHLine(258, 110, 122, GxEPD_BLACK);
+    printCentered("DESTROYED:", rightCenterX, 129);
+
+    if (twisterTileCount == 1) {
+      display.setFont(&FreeSansBold12pt7b);
+      snprintf(buf, sizeof(buf), "(%d, %d)", twisterTileX[0], twisterTileY[0]);
+      printCentered(buf, rightCenterX, 174);
+    } else if (twisterTileCount <= 3) {
+      display.setFont(&FreeSansBold9pt7b);
+      for (int i = 0; i < visibleCount; i++) {
+        snprintf(buf, sizeof(buf), "(%d, %d)", twisterTileX[i], twisterTileY[i]);
+        printCentered(buf, rightCenterX, 154 + (i * 24));
+      }
+    } else {
+      // 2-column layout fits 4-6 tile coordinates cleanly without crowding the footer
+      display.setFont(&FreeSansBold9pt7b);
+      static const int colX[2] = {284, 353};
+      for (int i = 0; i < visibleCount; i++) {
+        int col = i % 2;
+        int row = i / 2;
+        snprintf(buf, sizeof(buf), "(%d,%d)", twisterTileX[i], twisterTileY[i]);
+        printCentered(buf, colX[col], 154 + (row * 24));
+      }
+    }
+
+    // --- BOTTOM FOOTER OF CARD ---
+    display.drawFastHLine(cx + 12, 228, cw - 24, GxEPD_BLACK);
+    display.setFont(&FreeSansBold9pt7b);
+    if (visibleCount < twisterTileCount) {
+      printCentered("STORM MOVING...", cardCenterX, 252);
+    } else {
+      printCentered("PRESS ROLL TO DISMISS", cardCenterX, 252);
+    }
 
   } while (display.nextPage());
 }
