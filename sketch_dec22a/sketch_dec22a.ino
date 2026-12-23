@@ -324,8 +324,9 @@ void loop() {
     else if (twisterAnimFramesShown < TWISTER_MAX_ANIM_FRAMES &&
              (millis() - lastTwisterFrameMs >= TWISTER_FRAME_INTERVAL_MS)) {
       twisterFrame = (twisterFrame + 1) % 3;
-      if (twisterRevealedCount < twisterTileCount) {
-        twisterRevealedCount++; // Reveal one additional destroyed tile per frame for suspense
+      // Reveal one additional destroyed tile on every other refresh for extra suspense
+      if (twisterRevealedCount < twisterTileCount && (twisterAnimFramesShown % 2 == 0)) {
+        twisterRevealedCount++;
       }
       drawTwisterScreen(false);
       lastTwisterFrameMs = millis();
